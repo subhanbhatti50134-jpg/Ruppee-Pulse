@@ -155,13 +155,13 @@ async def fetch_klines(symbol: str, interval: str, limit: int = 200) -> list:
         }
         for k in raw
     ]
-    # Freshness: older candles never change, only the forming one does — so cache
-    # until the current candle closes. Using a fixed 60s window assumed 1m bars
-    # and collapsed every larger interval to the 2s floor, defeating the cache.
+    # Closed candles are immutable, but the forming candle must stay fresh:
+    # caching it until the interval closes makes every chart poll restore stale
+    # prices over the live WebSocket updates.
     if candles:
-        age = time.time() - candles[-1]["time"]
         span = INTERVAL_SECONDS.get(interval, 60)
-        ttl = max(2.0, span - age) if limit < 500 else 120.0
+        forming = time.time() < candles[-1]["time"] + span
+        ttl = 2.0 if forming else 300.0
     else:
         ttl = 30.0
     cache.set(key, candles, ttl=ttl)

@@ -14,10 +14,7 @@ def _public_user(user: dict) -> dict:
 
 def _bearer_token(request: Request) -> str:
     auth = request.headers.get("Authorization", "")
-    token = auth[7:].strip() if auth.startswith("Bearer ") else ""
-    if not token:
-        token = request.query_params.get("token", "")
-    return token
+    return auth[7:].strip() if auth.startswith("Bearer ") else ""
 
 
 def get_current_user(request: Request) -> dict:

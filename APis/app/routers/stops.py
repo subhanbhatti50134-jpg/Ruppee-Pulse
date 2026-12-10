@@ -12,7 +12,7 @@ router = APIRouter(prefix="/api/stops", tags=["stops"])
 @router.get("")
 def list_stops(request: Request):
     user = get_current_user(request)
-    stops = db.list_stop_orders(user["id"])
+    stops = db.list_stop_orders(user["id"], limit=None)
     pending = [s for s in stops if s["status"] == "PENDING"]
     return {"stops": stops, "pending_count": len(pending)}
 
@@ -22,6 +22,8 @@ def create_stop(payload: StopOrderIn, request: Request):
     user = get_current_user(request)
     if not payload.quantity and not payload.quote_quantity:
         raise HTTPException(status_code=400, detail="Provide quantity or total")
+    if payload.quantity and payload.quote_quantity:
+        raise HTTPException(status_code=400, detail="Provide either quantity or total, not both")
     if payload.order_type == "LIMIT" and not payload.limit_price:
         raise HTTPException(status_code=400, detail="Limit execution needs a limit price")
     if payload.order_type == "LIMIT" and not payload.quantity:
@@ -34,6 +36,11 @@ def create_stop(payload: StopOrderIn, request: Request):
     symbol = payload.symbol.upper()
     if not symbol.endswith("USDT"):
         symbol += "USDT"
+    mode = payload.mode
+    if mode == "auto":
+        mode = "live" if db.get_api_keys(user["id"]) else "demo"
+    if mode == "live" and not db.get_api_keys(user["id"]):
+        raise HTTPException(status_code=400, detail="Live stops require Binance API keys")
 
     legs = [(payload.kind, payload.trigger_price)]
     group_id = None
@@ -53,7 +60,7 @@ def create_stop(payload: StopOrderIn, request: Request):
             trigger,
             payload.quantity,
             payload.quote_quantity,
-            payload.mode,
+            mode,
             order_type=payload.order_type,
             limit_price=payload.limit_price,
             group_id=group_id,

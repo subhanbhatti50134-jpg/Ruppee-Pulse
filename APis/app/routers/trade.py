@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from .. import db, trade
 from ..models import ApiKeysIn, OrderIn
@@ -13,6 +13,8 @@ async def place_order(payload: OrderIn, request: Request):
     user = get_current_user(request)
     if not payload.quantity and not payload.quote_quantity:
         raise HTTPException(status_code=400, detail="Provide quantity or total")
+    if payload.quantity and payload.quote_quantity:
+        raise HTTPException(status_code=400, detail="Provide either quantity or total, not both")
     if payload.type == "LIMIT" and not payload.price:
         raise HTTPException(status_code=400, detail="Limit orders require a price")
     try:
@@ -31,9 +33,10 @@ async def open_orders(request: Request):
 
 
 @router.get("/history")
-def history(request: Request):
+def history(request: Request, mode: str = Query("auto", pattern="^(auto|demo|live)$")):
     user = get_current_user(request)
-    return {"orders": trade.get_order_history(user)}
+    resolved_mode = "live" if mode == "live" or (mode == "auto" and db.get_api_keys(user["id"])) else "demo"
+    return {"orders": trade.get_order_history(user, resolved_mode)}
 
 
 @router.delete("/orders/{order_id}")
@@ -47,11 +50,11 @@ async def cancel_order(order_id: str, request: Request):
 
 
 @router.get("/balances")
-async def balances(request: Request):
+async def balances(request: Request, mode: str = Query("auto", pattern="^(auto|demo|live)$")):
     user = get_current_user(request)
-    mode = "live" if db.get_api_keys(user["id"]) else "demo"
+    resolved_mode = "live" if mode == "live" or (mode == "auto" and db.get_api_keys(user["id"])) else "demo"
     try:
-        return await trade.get_balances(user, mode)
+        return await trade.get_balances(user, resolved_mode)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -59,11 +62,11 @@ async def balances(request: Request):
 
 
 @router.get("/portfolio")
-async def portfolio(request: Request):
+async def portfolio(request: Request, mode: str = Query("auto", pattern="^(auto|demo|live)$")):
     user = get_current_user(request)
-    mode = "live" if db.get_api_keys(user["id"]) else "demo"
+    resolved_mode = "live" if mode == "live" or (mode == "auto" and db.get_api_keys(user["id"])) else "demo"
     try:
-        return await trade.get_portfolio(user, mode)
+        return await trade.get_portfolio(user, resolved_mode)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -73,11 +76,11 @@ async def portfolio(request: Request):
 
 
 @router.get("/equity")
-async def equity(request: Request):
+async def equity(request: Request, mode: str = Query("auto", pattern="^(auto|demo|live)$")):
     user = get_current_user(request)
-    mode = "live" if db.get_api_keys(user["id"]) else "demo"
+    resolved_mode = "live" if mode == "live" or (mode == "auto" and db.get_api_keys(user["id"])) else "demo"
     try:
-        return await trade.get_equity_curve(user, mode)
+        return await trade.get_equity_curve(user, resolved_mode)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

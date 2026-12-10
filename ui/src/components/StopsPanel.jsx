@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api.js'
 import { useMarket } from '../context/MarketContext.jsx'
 import { fmtNum, timeAgo } from '../lib/format.js'
@@ -19,6 +19,7 @@ const StopsPanel = () => {
     tp: '',
     sl: '',
     exec: 'MARKET',
+    tradeMode: 'auto',
     limit: '',
   })
   const [notice, setNotice] = useState('')
@@ -115,7 +116,7 @@ const StopsPanel = () => {
         kind: isOco ? 'TAKE_PROFIT' : form.kind,
         trigger_price: isOco ? tp : trigger,
         quantity: qty,
-        mode: 'auto',
+        mode: form.tradeMode,
         order_type: form.exec,
         limit_price: form.exec === 'LIMIT' ? limit : null,
         ...(isOco ? { oco_trigger_price: sl } : {}),
@@ -178,6 +179,17 @@ const StopsPanel = () => {
         >
           <option value="SELL">SELL (exit long)</option>
           <option value="BUY">BUY (exit short)</option>
+        </select>
+        <select
+          aria-label="Trading mode"
+          title="Mode is fixed when the stop is armed"
+          value={form.tradeMode}
+          onChange={(e) => setForm({ ...form, tradeMode: e.target.value })}
+          className={`${inputCls} font-sans`}
+        >
+          <option value="auto">Auto trading mode</option>
+          <option value="demo">Demo trading</option>
+          <option value="live">Live trading</option>
         </select>
         {!isOco && (
           <select
@@ -287,7 +299,7 @@ const StopsPanel = () => {
         </div>
       )}
 
-      <div className="overflow-x-auto">
+      <div className="max-h-96 overflow-auto">
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b border-gray-800">
@@ -308,7 +320,7 @@ const StopsPanel = () => {
                 </td>
               </tr>
             )}
-            {stops.slice(0, 8).map((s) => (
+            {stops.map((s) => (
               <tr key={s.id} className="border-b border-gray-800/60">
                 <td className="px-2 py-1.5 text-xs font-semibold">
                   <span className={s.kind === 'STOP_LOSS' ? 'text-red-400' : 'text-emerald-400'}>

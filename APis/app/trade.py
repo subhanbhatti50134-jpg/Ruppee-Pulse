@@ -44,21 +44,30 @@ def round_price(price: float) -> float:
     return round(price, 6)
 
 
+def _executed_qty(order: dict) -> float:
+    executed = order.get("executed_quantity")
+    if executed is not None:
+        return float(executed)
+    return float(order.get("quantity") or 0) if order.get("status") == "FILLED" else 0.0
+
+
 def _order_view(order: dict) -> dict:
+    executed = _executed_qty(order)
     total = None
-    if order.get("type") == "LIMIT" and order.get("price"):
+    if order.get("avg_price") and executed:
+        total = order["avg_price"] * executed
+    elif order.get("type") == "LIMIT" and order.get("price"):
         total = order["price"] * order["quantity"]
-    elif order.get("avg_price"):
-        total = order["avg_price"] * order["quantity"]
     elif order.get("quote_quantity"):
         total = order["quote_quantity"]
     return {
-        "id": order["id"],
+        "id": order.get("id"),
         "symbol": order["symbol"],
         "side": order["side"],
         "type": order["type"],
         "price": order.get("price"),
         "quantity": order["quantity"],
+        "executed_quantity": order.get("executed_quantity"),
         "quote_quantity": order.get("quote_quantity"),
         "status": order["status"],
         "mode": order["mode"],
@@ -72,6 +81,45 @@ def _order_view(order: dict) -> dict:
 
 
 # ---------------------------------------------------------------- live mode
+
+
+def _cached_asset_price_usdt(asset: str) -> float:
+    if asset == "USDT":
+        return 1.0
+    direct = get_price(f"{asset}USDT")
+    if direct:
+        return float(direct)
+    for quote in ("BTC", "ETH", "BNB", "USDC"):
+        if quote == asset:
+            continue
+        cross = get_price(f"{asset}{quote}")
+        quote_price = get_price(f"{quote}USDT")
+        if cross and quote_price:
+            return float(cross) * float(quote_price)
+    return 0.0
+
+
+async def _asset_price_usdt(asset: str, tickers: dict | None = None) -> float:
+    if asset == "USDT":
+        return 1.0
+    tickers = get_tickers() if tickers is None else tickers
+    direct = tickers.get(f"{asset}USDT", {}).get("price")
+    if not direct:
+        direct = await get_price_async(f"{asset}USDT")
+    if direct:
+        return float(direct)
+    # Some Binance assets have no USDT pair. Price them through a liquid quote
+    # instead of silently dropping their value from the portfolio.
+    for quote in ("BTC", "ETH", "BNB", "USDC"):
+        if quote == asset:
+            continue
+        cross = await get_price_async(f"{asset}{quote}")
+        quote_price = tickers.get(f"{quote}USDT", {}).get("price")
+        if not quote_price:
+            quote_price = await get_price_async(f"{quote}USDT")
+        if cross and quote_price:
+            return float(cross) * float(quote_price)
+    return 0.0
 
 
 async def _live_balances(user: dict) -> list[dict]:
@@ -89,16 +137,10 @@ async def _live_balances(user: dict) -> list[dict]:
         if free <= 0 and locked <= 0:
             continue
         asset = item["asset"]
-        symbol = f"{asset}USDT"
-        price = tickers.get(symbol, {}).get("price") if asset != "USDT" else 1.0
-        if price is None:
-            try:
-                quote = await signed_request(
-                    api_key, api_secret, "GET", "/api/v3/ticker/price", {"symbol": symbol}
-                )
-                price = float(quote["price"])
-            except Exception:
-                price = 0.0
+        try:
+            price = await _asset_price_usdt(asset, tickers)
+        except Exception:
+            price = 0.0
         value = round((free + locked) * price, 6)
         balances.append(
             {
@@ -124,26 +166,60 @@ def _pkr_rate() -> float:
     return get_interbank_rate() or 0.0
 
 
+def _live_execution_fields(remote: dict) -> dict:
+    executed = float(remote.get("executed_quantity") or remote.get("executedQty") or 0)
+    quote_executed = float(
+        remote.get("executed_quote_quantity") or remote.get("cummulativeQuoteQty") or 0
+    )
+    avg_price = remote.get("avg_price")
+    if avg_price is None and executed and quote_executed:
+        avg_price = round(quote_executed / executed, 8)
+    updated_at = remote.get("updated_at")
+    if updated_at is None:
+        updated_at = remote.get("updateTime", 0) / 1000 or time.time()
+    return {
+        "status": remote.get("status", "NEW"),
+        "executed_quantity": executed,
+        "executed_quote_quantity": quote_executed,
+        "avg_price": avg_price,
+        "updated_at": updated_at,
+    }
+
+
+def _live_order_from_remote(remote: dict) -> dict:
+    return {
+        "binance_order_id": str(remote["orderId"]),
+        "symbol": remote["symbol"],
+        "side": remote["side"],
+        "type": remote["type"],
+        "price": float(remote.get("price") or 0),
+        "quantity": float(remote.get("origQty") or 0),
+        "mode": "live",
+        "created_at": remote.get("time", 0) / 1000,
+        **_live_execution_fields(remote),
+    }
+
+
 async def _live_open_orders(user: dict) -> list[dict]:
     keys = db.get_api_keys(user["id"])
     api_key = decrypt_secret(keys["encrypted_key"])
     api_secret = decrypt_secret(keys["encrypted_secret"])
     orders = await signed_request(api_key, api_secret, "GET", "/api/v3/openOrders")
-    return [
-        {
-            "binance_order_id": str(o["orderId"]),
-            "symbol": o["symbol"],
-            "side": o["side"],
-            "type": o["type"],
-            "price": float(o.get("price") or 0),
-            "quantity": float(o.get("origQty") or 0),
-            "status": o["status"],
-            "mode": "live",
-            "created_at": o.get("time", 0) / 1000,
-            "updated_at": o.get("updateTime", 0) / 1000,
-        }
-        for o in orders
-    ]
+    return [_live_order_from_remote(o) for o in orders]
+
+
+async def _live_order_status(user: dict, order: dict) -> dict:
+    keys = db.get_api_keys(user["id"])
+    api_key = decrypt_secret(keys["encrypted_key"])
+    api_secret = decrypt_secret(keys["encrypted_secret"])
+    remote = await signed_request(
+        api_key,
+        api_secret,
+        "GET",
+        "/api/v3/order",
+        {"symbol": order["symbol"], "orderId": order["binance_order_id"]},
+    )
+    return _live_order_from_remote(remote)
 
 
 async def test_live_keys(user: dict) -> dict:
@@ -209,6 +285,8 @@ async def place_live_order(user: dict, req) -> dict:
             "type": req.type,
             "price": req.price,
             "quantity": req.quantity or 0,
+            "executed_quantity": 0.0,
+            "executed_quote_quantity": 0.0,
             "quote_quantity": req.quote_quantity,
             "status": "REJECTED",
             "mode": "live",
@@ -221,10 +299,6 @@ async def place_live_order(user: dict, req) -> dict:
         db.insert_order(order)
         raise ValueError(exc.message) from exc
 
-    status = result.get("status", "NEW")
-    executed = float(result.get("executedQty") or 0)
-    quote_executed = float(result.get("cummulativeQuoteQty") or 0)
-    avg_price = round(quote_executed / executed, 8) if executed and quote_executed else None
     order = {
         "id": uuid.uuid4().hex,
         "user_id": user["id"],
@@ -234,12 +308,11 @@ async def place_live_order(user: dict, req) -> dict:
         "price": float(result.get("price") or 0) or req.price,
         "quantity": float(result.get("origQty") or req.quantity or 0),
         "quote_quantity": req.quote_quantity,
-        "status": status,
         "mode": "live",
         "binance_order_id": str(result.get("orderId")),
-        "avg_price": avg_price,
         "created_at": time.time(),
         "updated_at": time.time(),
+        **_live_execution_fields(result),
     }
     db.insert_order(order)
     return _order_view(order)
@@ -322,6 +395,8 @@ async def place_demo_order(user: dict, req) -> dict:
         "type": req.type,
         "price": req.price,
         "quantity": qty,
+        "executed_quantity": qty if status == "FILLED" else 0.0,
+        "executed_quote_quantity": total if status == "FILLED" else 0.0,
         "quote_quantity": total if req.type == "MARKET" else None,
         "status": status,
         "mode": "demo",
@@ -354,14 +429,14 @@ async def cancel_demo_order(order: dict) -> dict:
     return _order_view(order)
 
 
-async def _delete_remote_order(user: dict, order: dict) -> None:
+async def _delete_remote_order(user: dict, order: dict) -> dict:
     keys = db.get_api_keys(user["id"])
     if not keys:
         raise ValueError("No Binance API keys configured")
     api_key = decrypt_secret(keys["encrypted_key"])
     api_secret = decrypt_secret(keys["encrypted_secret"])
     try:
-        await signed_request(
+        return await signed_request(
             api_key,
             api_secret,
             "DELETE",
@@ -504,26 +579,66 @@ async def cancel_order(user: dict, order_id: str) -> dict:
     raise ValueError("Order not found")
 
 
+async def _reconcile_live_order_status(user: dict, order: dict) -> dict:
+    try:
+        remote = await _live_order_status(user, order)
+    except Exception as exc:
+        log.warning("live order status lookup failed for %s: %s", order.get("binance_order_id"), exc)
+        return order
+    changed = (
+        remote["status"] != order["status"]
+        or remote["executed_quantity"] != order.get("executed_quantity")
+        or remote["avg_price"] != order.get("avg_price")
+    )
+    if changed:
+        update_fields = {
+            "status": remote["status"],
+            "avg_price": remote["avg_price"],
+        }
+        if remote["executed_quantity"]:
+            update_fields["executed_quantity"] = remote["executed_quantity"]
+        if remote["executed_quote_quantity"]:
+            update_fields["executed_quote_quantity"] = remote["executed_quote_quantity"]
+        db.update_order(order["id"], **update_fields)
+        order.update(update_fields)
+    return order
+
+
 async def get_open_orders(user: dict) -> list[dict]:
-    local = [
-        _order_view(o)
-        for o in db.list_orders(user["id"], status="NEW", limit=100)
-    ]
+    local = [_order_view(o) for o in db.list_open_orders(user["id"])]
     if db.get_api_keys(user["id"]):
         try:
             remote = await _live_open_orders(user)
+            remote_by_id = {r["binance_order_id"]: r for r in remote}
+            for o in local:
+                if o.get("binance_order_id") in remote_by_id:
+                    o = await _reconcile_live_order_status(user, {**o, **remote_by_id[o["binance_order_id"]]})
             seen = {o["binance_order_id"] for o in local if o.get("binance_order_id")}
-            local.extend([r for r in remote if r["binance_order_id"] not in seen])
+            local.extend(
+                [
+                    _order_view({**r, "id": None})
+                    for r in remote
+                    if r["binance_order_id"] not in seen
+                ]
+            )
         except Exception as exc:
             log.warning("live open orders failed: %s", exc)
     local.sort(key=lambda o: -o["created_at"])
     return local
 
 
-def get_order_history(user: dict, limit: int = 50) -> list[dict]:
-    """History rows, with realized P&L attributed to each filled sell."""
-    views = [_order_view(o) for o in db.list_orders(user["id"], limit=limit)]
-    _, per_sell = _walk_fills(_filled_orders(user["id"]))
+def _live_reconcile_mode(user_id: str):
+    """Merge external Binance executions into this app's demo/history state."""
+    return db.list_executed_orders(user_id, "live")
+
+
+def get_order_history(user: dict, mode: str, limit: int = 50) -> list[dict]:
+    """History rows, with realized P&L attributed to each filled sell.
+
+    Orders are restricted to `mode` so demo history never mixes with live fills.
+    """
+    views = [_order_view(o) for o in db.list_orders(user["id"], limit=limit) if o["mode"] == mode]
+    _, per_sell = _walk_fills(db.list_executed_orders(user["id"], mode))
     for v in views:
         if v["status"] == "FILLED" and v["side"] == "SELL":
             v["pnl"] = round(per_sell.get(v["id"], 0.0), 6)
@@ -535,11 +650,11 @@ def get_order_history(user: dict, limit: int = 50) -> list[dict]:
 # ---------------------------------------------------------------- portfolio PnL
 
 
-def _filled_orders(user_id: str) -> list[dict]:
+def _filled_orders(user_id: str, mode: str) -> list[dict]:
     fills = [
         o
-        for o in db.list_orders(user_id, limit=1000)
-        if o["status"] == "FILLED" and o.get("avg_price")
+        for o in db.list_executed_orders(user_id, mode)
+        if o.get("avg_price")
     ]
     fills.sort(key=lambda o: o["created_at"])
     return fills
@@ -579,7 +694,7 @@ def _walk_fills(fills: list[dict]) -> tuple[dict[str, dict], dict[str, float]]:
 
 def compute_portfolio(user: dict, mode: str) -> dict:
     """Average-cost PnL per asset: realized + unrealized + allocation weights."""
-    books, _ = _walk_fills(_filled_orders(user["id"]))
+    books, _ = _walk_fills(_filled_orders(user["id"], mode))
     realized = sum(b["realized"] for b in books.values())
 
     tickers = get_tickers()
@@ -673,7 +788,7 @@ async def get_equity_curve(user: dict, mode: str, limit: int = 500) -> dict:
             holdings_end[b["asset"]] = qty
     equity_end = float(bal["total_usd"] or 0.0)
 
-    events = _filled_orders(user["id"])
+    events = _filled_orders(user["id"], mode)
     cash_delta = 0.0
     qty_delta: dict[str, float] = {}
     for o in events:

@@ -204,7 +204,9 @@ def test_stop_limit_fires_as_limit_order(client, user, tickers, pkr_rate):
 
     assert asyncio.run(stop_engine.process_pending_stops()) >= 1
     stop = next(s for s in c.get("/api/stops").json()["stops"] if s["id"] == stop_id)
-    assert stop["status"] == "FILLED"
+    # A triggered stop-limit only places a resting limit order; it is not filled
+    # until that limit order crosses, so the stop lands in PLACED, not FILLED.
+    assert stop["status"] == "PLACED"
     assert stop["linked_order_id"]
 
     # resting limit gets crossed by the market-crossing loop

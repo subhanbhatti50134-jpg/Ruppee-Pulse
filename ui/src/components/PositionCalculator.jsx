@@ -22,7 +22,9 @@ const PositionCalculator = ({ balanceUsd }) => {
     const r = Number(risk)
     const t = Number(target)
     const bal = Number(balanceUsd) || 0
-    if (!e || !s || !r || r <= 0 || r > 100 || bal <= 0) return { error: 'Risk must be between 0 and 100 %.' }
+    if (!e || !s || !r) return null
+    if (r <= 0 || r > 100) return { error: 'Risk must be between 0 and 100 %.' }
+    if (bal <= 0) return { error: 'Balance must be greater than zero.' }
     const riskUsd = (bal * r) / 100
     const stopDist = Math.abs(e - s)
     if (stopDist <= 0) return { error: 'Stop must differ from entry.' }

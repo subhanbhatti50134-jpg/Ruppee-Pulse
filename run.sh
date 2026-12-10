@@ -23,7 +23,7 @@ if ! curl -sf -s -m 2 -o /dev/null http://127.0.0.1:8010/api/health; then
       break
     fi
   done
-  if [ "$i" -eq 31 ]; then
+  if ! curl -sf -s -m 2 -o /dev/null http://127.0.0.1:8010/api/health; then
     echo "[run] ERROR: backend not healthy after 30 s — aborting"
     exit 1
   fi

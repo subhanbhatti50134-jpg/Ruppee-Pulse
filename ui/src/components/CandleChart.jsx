@@ -255,6 +255,7 @@ const CandleChart = ({ symbol, interval = '1h', height = 420, onIntervalChange }
         volumeRunRef.current = last
           ? { time: last.time, value: last.volume, last: tickers[symbol]?.volume ?? null }
           : { time: 0, value: 0, last: tickers[symbol]?.volume ?? null }
+        setErr(null)
         // Only snap to the newest bar on first load: doing it every 30s poll
         // yanks users who scrolled back to inspect history.
         if (firstLoad) {

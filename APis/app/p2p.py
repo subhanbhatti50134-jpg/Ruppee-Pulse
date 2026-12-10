@@ -355,6 +355,7 @@ class P2PAggregator:
     def __init__(self):
         self._task: asyncio.Task | None = None
         self._subscribers: list = []
+        self._refresh_lock = asyncio.Lock()
         self.last_error: str | None = None
 
     def subscribe(self, callback):
@@ -375,36 +376,47 @@ class P2PAggregator:
             except asyncio.CancelledError:
                 pass
 
-    async def refresh_once(self) -> dict:
-        p2p_state, interbank = await asyncio.gather(
-            fetch_p2p_snapshot(), fetch_interbank_rate()
-        )
-        premium = compute_premium(p2p_state, interbank)
-        if premium:
-            premium_history.push(premium)
-        payload = {
-            "type": "p2p",
-            "data": {
-                "p2p": p2p_state,
-                "interbank": interbank,
-                "premium": premium,
-                "ma": premium_history.moving_average(),
-            },
+    @staticmethod
+    def _payload(p2p_state: dict, interbank: float | None) -> dict:
+        return {
+            "p2p": p2p_state,
+            "interbank": interbank,
+            "premium": compute_premium(p2p_state, interbank),
+            "ma": premium_history.moving_average(),
         }
-        self.last_error = None
-        for callback in list(self._subscribers):
-            try:
-                await callback(payload)
-            except Exception as exc:
-                log.debug("p2p broadcast failed: %s", exc)
-        return payload["data"]
+
+    async def refresh_once(self, force: bool = False) -> dict:
+        async with self._refresh_lock:
+            # Endpoint cold-cache requests can pile up behind the aggregator.
+            # Once the first request has populated the cache, later waiters reuse
+            # it instead of fetching again and inserting duplicate MA samples.
+            if not force:
+                cached = get_p2p_state()
+                if cached.get("ts"):
+                    return self._payload(cached, get_interbank_rate())
+
+            p2p_state, interbank = await asyncio.gather(
+                fetch_p2p_snapshot(), fetch_interbank_rate()
+            )
+            premium = compute_premium(p2p_state, interbank)
+            if premium:
+                premium_history.push(premium)
+            data = self._payload(p2p_state, interbank)
+            payload = {"type": "p2p", "data": data}
+            self.last_error = None
+            for callback in list(self._subscribers):
+                try:
+                    await callback(payload)
+                except Exception as exc:
+                    log.debug("p2p broadcast failed: %s", exc)
+            return data
 
     async def _loop(self):
         # First refresh immediately, then on the configured cadence.
         while True:
             started = time.monotonic()
             try:
-                await self.refresh_once()
+                await self.refresh_once(force=True)
             except Exception as exc:
                 self.last_error = str(exc)
                 log.warning("p2p refresh failed: %s", exc)

@@ -62,10 +62,15 @@ async def process_stop(stop: dict) -> None:
             user_id=stop["user_id"],
         )
         return
-    db.finalize_stop_order(stop["id"], linked_order_id=order["id"])
+    final_status = "FILLED" if order.get("status") == "FILLED" else "PLACED"
+    db.finalize_stop_order(
+        stop["id"],
+        linked_order_id=order["id"],
+        status=final_status,
+    )
     canceled = db.cancel_stop_group_siblings(stop["user_id"], stop.get("group_id"), stop["id"])
     exec_label = "limit" if exec_type == "LIMIT" else "market"
-    verb = "filled" if order.get("status") == "FILLED" else order.get("status", "placed")
+    verb = order.get("status", "placed")
     pair_note = f" · OCO canceled {canceled} sibling" + ("s" if canceled != 1 else "") if canceled else ""
     await alert_engine._emit(
         "stop",

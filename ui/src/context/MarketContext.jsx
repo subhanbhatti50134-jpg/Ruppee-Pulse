@@ -44,6 +44,7 @@ export const MarketProvider = ({ children }) => {
     () => localStorage.getItem(SELECTED_SYMBOL_KEY) || 'BTCUSDT',
   )
   const [watchlist, setWatchlist] = useState([])
+  const [sessionToken, setSessionToken] = useState(() => getCurrentUser()?.token || '')
   const alertIds = useRef(new Set())
   const tickersRef = useRef({})
   // True once the socket has delivered data: a slow REST snapshot (p2p/rates
@@ -136,7 +137,9 @@ export const MarketProvider = ({ children }) => {
   // Load the watchlist for the signed-in user (reloads on login/logout).
   useEffect(() => {
     const loadWatchlist = async () => {
-      if (!getCurrentUser()) {
+      const currentUser = getCurrentUser()
+      setSessionToken(currentUser?.token || '')
+      if (!currentUser) {
         setWatchlist([])
         return
       }
@@ -189,7 +192,9 @@ export const MarketProvider = ({ children }) => {
       const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
       const url = `${proto}://${window.location.host}/ws`
       try {
-        socket = new WebSocket(url)
+        socket = sessionToken
+          ? new WebSocket(url, [`rp-auth.${sessionToken}`])
+          : new WebSocket(url)
       } catch {
         scheduleRetry()
         return
@@ -254,7 +259,7 @@ export const MarketProvider = ({ children }) => {
         try { socket.close() } catch { /* already closed */ }
       }
     }
-  }, [pushAlert, scheduleFlush])
+  }, [pushAlert, scheduleFlush, sessionToken])
 
   // Re-fetch REST tickers while WS is down so prices don't freeze forever.
   useEffect(() => {

@@ -12,7 +12,6 @@ from .config import (
     DEMO_STARTING_BALANCE,
     P2P_REFRESH_SECONDS,
     PREMIUM_SAMPLE_RETENTION,
-    SESSION_TTL_SECONDS,
 )
 
 # Reentrant: get_conn() takes it for lazy init while callers already hold it.
@@ -51,6 +50,8 @@ CREATE TABLE IF NOT EXISTS orders (
     type TEXT NOT NULL,
     price REAL,
     quantity REAL NOT NULL,
+    executed_quantity REAL,
+    executed_quote_quantity REAL,
     quote_quantity REAL,
     status TEXT NOT NULL,
     mode TEXT NOT NULL,
@@ -146,6 +147,8 @@ def get_conn() -> sqlite3.Connection:
                     "ALTER TABLE stop_orders ADD COLUMN limit_price REAL",
                     "ALTER TABLE stop_orders ADD COLUMN group_id TEXT",
                     "ALTER TABLE orders ADD COLUMN error TEXT",
+                    "ALTER TABLE orders ADD COLUMN executed_quantity REAL",
+                    "ALTER TABLE orders ADD COLUMN executed_quote_quantity REAL",
                 ):
                     try:
                         _conn.execute(stmt)
@@ -231,15 +234,6 @@ def get_session(token: str) -> dict | None:
     row = cur.fetchone()
     if not row:
         return None
-    # Sliding expiration: extend the session on every authenticated request so
-    # active users don't get logged out while they're using the app.
-    with _lock:
-        conn = get_conn()
-        conn.execute(
-            "UPDATE sessions SET expires_at = ? WHERE token = ?",
-            (time.time() + SESSION_TTL_SECONDS, token),
-        )
-        conn.commit()
     return dict(row)
 
 
@@ -350,8 +344,9 @@ def insert_order(order: dict):
         conn = get_conn()
         conn.execute(
             """INSERT INTO orders (id, user_id, symbol, side, type, price, quantity,
-               quote_quantity, status, mode, binance_order_id, avg_price, created_at, updated_at, error)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               executed_quantity, executed_quote_quantity, quote_quantity, status, mode,
+               binance_order_id, avg_price, created_at, updated_at, error)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 order["id"],
                 order["user_id"],
@@ -360,6 +355,8 @@ def insert_order(order: dict):
                 order["type"],
                 order.get("price"),
                 order["quantity"],
+                order.get("executed_quantity"),
+                order.get("executed_quote_quantity"),
                 order.get("quote_quantity"),
                 order["status"],
                 order["mode"],
@@ -409,6 +406,26 @@ def get_order(order_id: str, user_id: str) -> dict | None:
 
 def list_open_demo_orders() -> list[dict]:
     cur = get_conn().execute("SELECT * FROM orders WHERE mode = 'demo' AND status = 'NEW'")
+    return _rows(cur)
+
+
+def list_open_orders(user_id: str) -> list[dict]:
+    cur = get_conn().execute(
+        "SELECT * FROM orders WHERE user_id = ? AND status IN ('NEW', 'PARTIALLY_FILLED') "
+        "ORDER BY created_at DESC",
+        (user_id,),
+    )
+    return _rows(cur)
+
+
+def list_executed_orders(user_id: str, mode: str) -> list[dict]:
+    """All fills for one trading mode, including the executed part of partial orders."""
+    cur = get_conn().execute(
+        "SELECT * FROM orders WHERE user_id = ? AND mode = ? "
+        "AND (status = 'FILLED' OR COALESCE(executed_quantity, 0) > 0) "
+        "AND avg_price IS NOT NULL ORDER BY created_at ASC",
+        (user_id, mode),
+    )
     return _rows(cur)
 
 
@@ -483,12 +500,24 @@ def insert_alert_event(kind: str, message: str, payload: dict | None = None, use
                VALUES (?,?,?,?,?,?)""",
             (event["id"], user_id, kind, message, event["payload"], event["created_at"]),
         )
-        conn.execute(
-            """DELETE FROM alert_events WHERE id NOT IN (
-                 SELECT id FROM alert_events ORDER BY created_at DESC LIMIT ?
-               )""",
-            (ALERT_RETENTION,),
-        )
+        # Retention is isolated per owner (and for global events), so one active
+        # account cannot evict another account's alert history.
+        if user_id is None:
+            conn.execute(
+                """DELETE FROM alert_events WHERE user_id IS NULL AND id NOT IN (
+                     SELECT id FROM alert_events WHERE user_id IS NULL
+                     ORDER BY created_at DESC LIMIT ?
+                   )""",
+                (ALERT_RETENTION,),
+            )
+        else:
+            conn.execute(
+                """DELETE FROM alert_events WHERE user_id = ? AND id NOT IN (
+                     SELECT id FROM alert_events WHERE user_id = ?
+                     ORDER BY created_at DESC LIMIT ?
+                   )""",
+                (user_id, user_id, ALERT_RETENTION),
+            )
         conn.commit()
     event["payload"] = payload or {}
     return event
@@ -722,18 +751,17 @@ def create_stop_order(
     return stop
 
 
-def list_stop_orders(user_id: str, status: str | None = None, limit: int = 100) -> list[dict]:
+def list_stop_orders(user_id: str, status: str | None = None, limit: int | None = 100) -> list[dict]:
+    sql = "SELECT * FROM stop_orders WHERE user_id = ?"
+    params: list = [user_id]
     if status:
-        cur = get_conn().execute(
-            "SELECT * FROM stop_orders WHERE user_id = ? AND status = ? "
-            "ORDER BY created_at DESC LIMIT ?",
-            (user_id, status, limit),
-        )
-    else:
-        cur = get_conn().execute(
-            "SELECT * FROM stop_orders WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
-            (user_id, limit),
-        )
+        sql += " AND status = ?"
+        params.append(status)
+    sql += " ORDER BY created_at DESC"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(limit)
+    cur = get_conn().execute(sql, params)
     return _rows(cur)
 
 
@@ -755,15 +783,28 @@ def claim_stop_order(stop_id: str) -> bool:
         return cur.rowcount > 0
 
 
-def finalize_stop_order(stop_id: str, linked_order_id: str | None = None, error: str | None = None):
+def finalize_stop_order(
+    stop_id: str,
+    linked_order_id: str | None = None,
+    error: str | None = None,
+    status: str | None = None,
+):
     with _lock:
         conn = get_conn()
-        status = "FAILED" if error else "FILLED"
+        final_status = status or ("FAILED" if error else "FILLED")
         conn.execute(
             "UPDATE stop_orders SET status = ?, linked_order_id = ?, error = ? WHERE id = ?",
-            (status, linked_order_id, error, stop_id),
+            (final_status, linked_order_id, error, stop_id),
         )
         conn.commit()
+
+
+def get_stop_by_linked_order(order_id: str) -> dict | None:
+    cur = get_conn().execute(
+        "SELECT * FROM stop_orders WHERE linked_order_id = ?", (order_id,)
+    )
+    row = cur.fetchone()
+    return dict(row) if row else None
 
 
 def delete_stop_order(user_id: str, stop_id: str) -> bool:

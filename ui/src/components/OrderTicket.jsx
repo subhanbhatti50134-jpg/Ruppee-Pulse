@@ -3,7 +3,7 @@ import { api } from '../lib/api.js'
 import { useMarket } from '../context/MarketContext.jsx'
 import { fmtNum, fmtUsd, baseAsset } from '../lib/format.js'
 
-const OrderTicket = ({ compact = false, defaultSymbol }) => {
+const OrderTicket = ({ compact = false, defaultSymbol, mode: controlledMode, onModeChange }) => {
   const { selectedSymbol, setSelectedSymbol, tickers, buyRate } = useMarket()
   const symbol = defaultSymbol || selectedSymbol
   const [side, setSide] = useState('BUY')
@@ -15,14 +15,16 @@ const OrderTicket = ({ compact = false, defaultSymbol }) => {
   const [confirming, setConfirming] = useState(false)
   const [feedback, setFeedback] = useState(null)
   const [balances, setBalances] = useState(null)
-  const [mode, setMode] = useState('auto')
+  const [internalMode, setInternalMode] = useState('auto')
+  const mode = controlledMode ?? internalMode
+  const setMode = onModeChange ?? setInternalMode
 
   const ticker = tickers[symbol]
   const marketPrice = ticker?.price ?? null
 
   const loadBalances = async () => {
     try {
-      const res = await api('/api/trade/balances')
+      const res = await api(`/api/trade/balances?mode=${mode}`)
       setBalances(res)
     } catch {
       setBalances(null)
@@ -34,7 +36,7 @@ const OrderTicket = ({ compact = false, defaultSymbol }) => {
     const handler = () => loadBalances()
     window.addEventListener('rp:order-placed', handler)
     return () => window.removeEventListener('rp:order-placed', handler)
-  }, [])
+  }, [mode])
 
   useEffect(() => {
     setPrice('')
@@ -51,7 +53,8 @@ const OrderTicket = ({ compact = false, defaultSymbol }) => {
     // LIMIT switch would fake a quantity the user never entered.
     : type === 'MARKET' && Number(total) > 0 && execPrice ? Number(total)
     : null
-  const FEE_RATE = 0.001
+  const isDemo = mode === 'demo' || (mode === 'auto' && balances?.mode === 'demo')
+  const FEE_RATE = isDemo ? 0 : 0.001
   const estFee = estTotal ? estTotal * FEE_RATE : null
   const netReceive =
     estTotal && execPrice
@@ -134,7 +137,11 @@ const OrderTicket = ({ compact = false, defaultSymbol }) => {
         </label>
         <label className="block text-xs text-slate-400">
           Mode
-          <select value={mode} onChange={(e) => setMode(e.target.value)} className={`${inputCls} mt-1`}>
+          <select
+            value={mode}
+            onChange={(e) => { setMode(e.target.value); setConfirming(false); setFeedback(null) }}
+            className={`${inputCls} mt-1`}
+          >
             <option value="auto">Auto</option>
             <option value="demo">Demo</option>
             <option value="live">Live</option>
@@ -198,7 +205,11 @@ const OrderTicket = ({ compact = false, defaultSymbol }) => {
           step="any"
           min="0"
           value={quantity}
-          onChange={(e) => { setQuantity(e.target.value); setConfirming(false) }}
+          onChange={(e) => {
+            setQuantity(e.target.value)
+            if (e.target.value !== '') setTotal('')
+            setConfirming(false)
+          }}
           placeholder="0.00"
           className={`${inputCls} mt-1`}
         />
@@ -212,7 +223,11 @@ const OrderTicket = ({ compact = false, defaultSymbol }) => {
             step="any"
             min="0"
             value={total}
-            onChange={(e) => { setTotal(e.target.value); setConfirming(false) }}
+            onChange={(e) => {
+            setTotal(e.target.value)
+            if (e.target.value !== '') setQuantity('')
+            setConfirming(false)
+          }}
             placeholder="100"
             className={`${inputCls} mt-1`}
           />
@@ -236,11 +251,11 @@ const OrderTicket = ({ compact = false, defaultSymbol }) => {
             <span className="font-mono text-slate-200">≈ {fmtUsd(estTotal)}</span>
           </div>
           <div className="mt-1 flex justify-between">
-            <span>Trading fee (0.1%)</span>
+            <span>{isDemo ? 'Trading fee (demo)' : 'Estimated trading fee (0.1%)'}</span>
             <span className="font-mono text-amber-300">− {fmtUsd(estFee)}</span>
           </div>
           <div className="mt-1 flex justify-between border-t border-slate-800 pt-1">
-            <span>You receive</span>
+            <span>{isDemo ? 'You receive (demo)' : 'Estimated you receive'}</span>
             <span className="font-mono text-emerald-300">
               ≈ {side === 'BUY' ? `${fmtNum(netReceive, 6)} ${base}` : `${fmtNum(netReceive, 4)} USDT`}
             </span>

@@ -13,6 +13,7 @@ import Signup from './pages/signup.jsx'
 import { getCurrentUser } from './pages/auth.js'
 import { MarketProvider } from './context/MarketContext.jsx'
 import Toasts from './components/Toasts.jsx'
+import ErrorBoundary from './components/ErrorBoundary.jsx'
 
 const ProtectedRoute = ({ children }) => {
   const location = useLocation()
@@ -24,7 +25,8 @@ const ProtectedRoute = ({ children }) => {
   return children
 }
 
-const protectedPage = (element) => <ProtectedRoute>{element}</ProtectedRoute>
+const page = (element) => <ErrorBoundary>{element}</ErrorBoundary>
+const protectedPage = (element) => <ProtectedRoute>{page(element)}</ProtectedRoute>
 
 const App = () => {
   return (
@@ -39,9 +41,9 @@ const App = () => {
           <Route path="/wallet" element={protectedPage(<Wallet />)} />
           <Route path="/analytics" element={protectedPage(<Analytics />)} />
           <Route path="/profile" element={protectedPage(<Profile />)} />
-          <Route path="/login" element={<Login />} />
-          <Route path="/signup" element={<Signup />} />
-          <Route path="/*" element={<Card />} />
+          <Route path="/login" element={page(<Login />)} />
+          <Route path="/signup" element={page(<Signup />)} />
+          <Route path="/*" element={page(<Card />)} />
         </Routes>
         <Toasts />
       </BrowserRouter>

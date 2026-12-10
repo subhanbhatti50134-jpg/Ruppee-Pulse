@@ -161,6 +161,7 @@ const HistoryRow = React.memo(({ o }) => (
 const Trade = () => {
   const { selectedSymbol, tickers, wsConnected } = useMarket()
   const [interval_, setInterval_] = useState('1h')
+  const [mode, setMode] = useState('auto')
   const [openOrders, setOpenOrders] = useState([])
   const [positions, setPositions] = useState([])
   const [history, setHistory] = useState([])
@@ -182,9 +183,9 @@ const Trade = () => {
       const [open, hist, bal, keys, port] = await Promise.all([
         api('/api/trade/orders'),
         api('/api/trade/history'),
-        api('/api/trade/balances'),
+        api(`/api/trade/balances?mode=${mode}`),
         api('/api/trade/keys'),
-        api('/api/trade/portfolio'),
+        api(`/api/trade/portfolio?mode=${mode}`),
       ])
       setOpenOrders(open.orders || [])
       setHistory(hist.orders || [])
@@ -196,7 +197,7 @@ const Trade = () => {
       errorFromRef.current = 'load'
       setError(err.message)
     }
-  }, [])
+  }, [mode])
 
   useEffect(() => {
     load()
@@ -261,7 +262,7 @@ const Trade = () => {
     try {
       const res = await api('/api/trade/order', {
         method: 'POST',
-        body: { symbol: `${p.asset}USDT`, side: 'SELL', type: 'MARKET', quantity: qty, mode: 'auto' },
+        body: { symbol: `${p.asset}USDT`, side: 'SELL', type: 'MARKET', quantity: qty, mode },
       })
       const order = res.order
       // A live order that hasn't reported a fill comes back with avg_price null;
@@ -280,7 +281,7 @@ const Trade = () => {
       errorFromRef.current = 'action'
       setError(err.message)
     }
-  }, [load])
+  }, [load, mode])
 
   const openPnl = positions.reduce((sum, p) => sum + positionPnl(p).pnl, 0)
 
@@ -340,7 +341,7 @@ const Trade = () => {
             <div className="mb-4 border-b border-gray-800 pb-3">
               <h2 className="text-lg font-semibold">ORDER TICKET</h2>
             </div>
-            <OrderTicket />
+            <OrderTicket mode={mode} onModeChange={setMode} />
           </div>
         </section>
 
